@@ -30,7 +30,11 @@ function privateControlDir(): string {
 export const sshKeyPath = (name: string): string => path.join(CS_SSH_KEYS_DIR, name);
 const sessionKeyPath = (sessionId: string): string => sshKeyPath(sessionKeyName(sessionId));
 
-type CommandResult = { stdout: string; stderr: string; code: number };
+type CommandResult = { stdout: string; stderr: string; code: number; dropped?: boolean };
+
+// The SSH host's persistent shell dropped while a command was in flight (e.g. a connection gone stale over a long idle),
+// so the command may or may not have run; an idempotent caller can retry it on a fresh shell.
+export class SshConnectionClosed extends Error { }
 
 // The single command in flight on a shell; its streams accumulate until both sentinels arrive (see sshShell).
 type Pending = { rid: string; outBuf: string; errBuf: string; resolve: (r: CommandResult) => void }; // resolve latches
@@ -114,7 +118,8 @@ export class SshManager {
     // batch: a background poll won't open a new connection that would raise a Duo box it can't answer — it rides an
     // existing shell or fails fast (caller retries). A user-driven call authenticates interactively.
     public async runRemoteCommand(alias: string, command: string, opts?: { batch?: boolean }): Promise<string> {
-        const { stdout, stderr, code } = await this.enqueue(alias, async () => this.runOnShell(await this.ensureShell(alias, !!opts?.batch), command));
+        const { stdout, stderr, code, dropped } = await this.enqueue(alias, async () => this.runOnShell(await this.ensureShell(alias, !!opts?.batch), command));
+        if (dropped) { throw new SshConnectionClosed(`exit ${code}: ${stderr.trim() || command}`); }
         if (code !== 0) { throw new Error(`exit ${code}: ${stderr.trim() || command}`); }
         return stdout;
     }
@@ -229,7 +234,7 @@ export class SshManager {
             }
             if (this.shells.get(alias) === shell) { this.shells.delete(alias); }
             if (shell.connecting) { shell.connecting = false; ready.reject(onConnect()); }
-            shell.current?.resolve({ stdout: shell.current.outBuf, stderr: `${shell.current.errBuf}\nssh connection closed`, code: 255 });
+            shell.current?.resolve({ stdout: shell.current.outBuf, stderr: `${shell.current.errBuf}\nssh connection closed`, code: 255, dropped: true });
         };
         proc.on('close', (code: number | null) => drop(() => new Error(`SSH connection to ${alias} closed (exit ${code ?? 'null'})`)));
         proc.on('error', (err: Error) => drop(() => err));

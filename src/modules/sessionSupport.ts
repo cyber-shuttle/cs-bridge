@@ -3,7 +3,7 @@ import { Logger, errMsg } from './../logger';
 import { PlaneError, type Deployment } from '../plane';
 import { getSession, patch, setError, observe, statusOf, live, claim, owns, disown } from '../extensionStore';
 import { recordSessionRun, sacctStats } from '../sessionRunSupport';
-import { SshManager, deleteSessionPrivateKey, hasSessionKey, syncSshConfig } from './sshSupport';
+import { SshConnectionClosed, SshManager, deleteSessionPrivateKey, hasSessionKey, syncSshConfig } from './sshSupport';
 import { getSampleViaSrun, getSlurmJobStatus } from './slurmSupport';
 import { buildSlurmScript } from './slurmParse';
 import { isReachable, isTerminal } from './sessionMachine';
@@ -175,7 +175,7 @@ export class SlurmBackend implements Backend {
         const stopCommand = `scancel ${session.jobId}`;
         this.log(session, `sending stop command: ${stopCommand}`);
         try {
-            await (session.clusterConfigId ? this.transports.plane.stopProcess(session.jobId) : SshManager.getInstance().runRemoteCommand(session.alias, stopCommand)); // a Stop is the user's, so the owner window may authenticate for it
+            await (session.clusterConfigId ? this.transports.plane.stopProcess(session.jobId) : this.scancel(session, stopCommand));
             observe(session, SlurmJobStatus.CANCELLED);
             this.log(session, `stop command sent successfully`);
         }
@@ -184,6 +184,18 @@ export class SlurmBackend implements Backend {
             if (read) { observe(session, read.status); }
             if (!isTerminal(statusOf(session))) { throw new Error(`failed to send stop command: ${errMsg(err)}`, { cause: err }); }
             this.log(session, `job already ended`);
+        }
+    }
+
+    // A Stop is the user's, so the owner window may authenticate for it. A shell gone stale over a long run drops on the
+    // write; scancel is idempotent, so it is sent once more on a fresh connection.
+    private async scancel(session: SlurmSession, stopCommand: string): Promise<void> {
+        const ssh = SshManager.getInstance();
+        try { await ssh.runRemoteCommand(session.alias, stopCommand); }
+        catch (err) {
+            if (!(err instanceof SshConnectionClosed)) { throw err; }
+            this.warn(session, `SSH connection closed during stop; retrying on a fresh connection`);
+            await ssh.runRemoteCommand(session.alias, stopCommand);
         }
     }
 
