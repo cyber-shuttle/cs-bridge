@@ -16,7 +16,7 @@ import { Ec2 } from './modules/ec2';
 import { fakeClient } from './modules/fakeEc2Client';
 import { openSummaryPanel } from './summaryPanel';
 import { sleep } from './modules/util';
-import { SshManager } from './modules/sshSupport';
+import { SshConnectionClosed, SshManager } from './modules/sshSupport';
 
 const files = memoryFiles();
 const fail = (err: unknown) => assert.fail(String(err));
@@ -284,6 +284,32 @@ test('a Start on a CyberShuttle host launches a deployment on its cluster throug
     assert.equal(calls.at(-1), 'stop p1');
     assert.equal(s.observed?.state, SlurmJobStatus.CANCELLED);
     assert.deepEqual(commands, []);
+});
+
+test('a Stop whose stale SSH shell drops mid-scancel sends it again on a fresh connection', async (t) => {
+    const commands: string[] = [];
+    t.mock.method(SshManager, 'getInstance', () => ({
+        runRemoteCommand: async (_: string, command: string) => {
+            commands.push(command);
+            if (commands.length === 1) { throw new SshConnectionClosed('exit 255: ssh connection closed'); }
+            return '';
+        },
+    }) as never);
+    const s = running();
+    await new SlurmBackend({} as never, () => ({}) as never).stop(s);
+    assert.deepEqual(commands, ['scancel 7', 'scancel 7']);
+    assert.equal(s.observed?.state, SlurmJobStatus.CANCELLED);
+});
+
+test('a Stop refused by Slurm is not retried and leaves the job running', async (t) => {
+    const commands: string[] = [];
+    t.mock.method(SshManager, 'getInstance', () => ({
+        runRemoteCommand: async (_: string, command: string) => { commands.push(command); throw new Error(command.startsWith('scancel') ? 'exit 1: scancel: error: Access denied' : 'exit 1'); },
+    }) as never);
+    const s = running();
+    await assert.rejects(new SlurmBackend({} as never, () => ({}) as never).stop(s), /failed to send stop command: exit 1: scancel/);
+    assert.equal(commands.filter(c => c.startsWith('scancel')).length, 1);
+    assert.equal(s.observed?.state, SlurmJobStatus.RUNNING);
 });
 
 test('a second Start during a preview keeps the claim and gives the first attach back', async (t) => {

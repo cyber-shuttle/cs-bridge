@@ -15,6 +15,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - The `csbridge.transport` setting and **Default Transport**: an SSH host's run always uses a Dev Tunnel, a CyberShuttle host's the CyberShuttle API.
 
+### Fixed
+
+- Stopping a long-running session no longer fails with `ssh connection closed`: when the SSH connection has gone stale, `scancel` is sent again on a fresh one.
+
 ## [0.4.1] - 2026-11-03
 
 ### Fixed
